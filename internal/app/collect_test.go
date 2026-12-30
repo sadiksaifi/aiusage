@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +32,7 @@ func TestCollectPreservesFieldsAndAddsResetCountdown(t *testing.T) {
 	c := client{http: server.Client(), claudeURL: server.URL + "/claude", codexURL: server.URL + "/codex"}
 	report := c.collect(context.Background(), stored(login{token: "claude-token"}), stored(login{token: "codex-token", account: "account"}), now)
 	require.NoError(t, report.err())
-	require.JSONEq(t, `{"claude":{"five_hour":{"utilization":84,"resets_at":"Thu 22 Oct, 01:02","resets_in":"1h 2m","used_dollars":0,"locked_reason":null},"seven_day":null,"error":null},"codex":{"five_hour":null,"seven_day":{"used_percent":20,"resets_at":"Fri 23 Oct, 00:02","resets_in":"1d 2m"},"error":null}}`, mustJSON(t, report))
+	require.JSONEq(t, `{"claude":{"five_hour":{"utilization":84,"resets_at":"Thu 22 Oct, 01:02","resets_in":"1h 2m","used_dollars":0,"locked_reason":null},"seven_day":null,"fetched_at":"2026-10-22T00:00:00Z","error":null},"codex":{"five_hour":null,"seven_day":{"used_percent":20,"resets_at":"Fri 23 Oct, 00:02","resets_in":"1d 2m"},"fetched_at":"2026-10-22T00:00:00Z","error":null}}`, mustJSON(t, report))
 }
 
 func TestCollectKeepsOtherProviderWhenOneIsRejected(t *testing.T) {
@@ -63,6 +66,41 @@ func TestCollectFailsOnlyWhenEveryProviderFails(t *testing.T) {
 	signedOut := login{err: fmt.Errorf("%w; run `codex login`", errSignedOut)}
 	err := c.collect(context.Background(), stored(login{}), stored(signedOut), time.Now()).err()
 	require.EqualError(t, err, "no usage to show\nClaude: usage API returned HTTP 429; rate limited; retry in 5m\nCodex: not signed in; run `codex login`")
+}
+
+func TestCollectReusesUsageForAMinute(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/claude" {
+			_, _ = w.Write([]byte(`{"five_hour":{"utilization":84,"resets_at":"2026-10-22T01:02:00Z"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"email":"private@example.com","rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":1792630920}}}`))
+	}))
+	defer server.Close()
+	c := client{http: server.Client(), claudeURL: server.URL + "/claude", codexURL: server.URL + "/codex", cache: cache{dir: t.TempDir()}}
+	now := time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC)
+	c.collect(context.Background(), stored(login{}), stored(login{}), now)
+	require.EqualValues(t, 2, requests.Load())
+
+	unread := func() login { t.Error("credentials read despite a fresh cache"); return login{} }
+	report := c.collect(context.Background(), unread, unread, now.Add(59*time.Second))
+	require.EqualValues(t, 2, requests.Load())
+	require.Equal(t, float64(84), report.Claude.FiveHour["utilization"])
+	require.Equal(t, "1h 1m", report.Claude.FiveHour["resets_in"])
+	require.Equal(t, float64(20), report.Codex.FiveHour["used_percent"])
+	require.Equal(t, "1h 1m", report.Codex.FiveHour["resets_in"])
+
+	c.collect(context.Background(), stored(login{}), stored(login{}), now.Add(time.Minute))
+	require.EqualValues(t, 4, requests.Load())
+	c.refresh = true
+	c.collect(context.Background(), stored(login{}), stored(login{}), now.Add(61*time.Second))
+	require.EqualValues(t, 6, requests.Load())
+
+	entry, err := os.ReadFile(filepath.Join(c.cache.dir, "codex.json"))
+	require.NoError(t, err)
+	require.NotContains(t, string(entry), "private@example.com")
 }
 
 func TestMissingCodexLoginCountsAsSignedOut(t *testing.T) {

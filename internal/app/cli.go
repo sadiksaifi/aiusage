@@ -16,7 +16,7 @@ import (
 )
 
 func Run(ctx context.Context) error {
-	var jsonOutput, upgradeRequested bool
+	var jsonOutput, refresh, upgradeRequested bool
 	cmd := &cobra.Command{
 		Use:   "aiusage",
 		Short: "See Claude Code and Codex usage and reset times",
@@ -30,7 +30,7 @@ func Run(ctx context.Context) error {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), 35*time.Second)
 			defer cancel()
-			data := newClient().collect(ctx, func() login { return loadClaude(ctx) }, loadCodex, time.Now())
+			data := newClient(refresh).collect(ctx, func() login { return loadClaude(ctx) }, loadCodex, time.Now())
 			if err := data.err(); err != nil {
 				return err
 			}
@@ -57,5 +57,6 @@ func Run(ctx context.Context) error {
 	}
 	cmd.Flags().BoolVar(&upgradeRequested, "upgrade", false, "Upgrade via Homebrew or a SHA-256-verified release download")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print full JSON, including null fields")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Fetch current usage instead of results up to a minute old")
 	return fang.Execute(ctx, cmd, fang.WithVersion(currentVersion()), fang.WithNotifySignal(os.Interrupt, syscall.SIGTERM))
 }

@@ -103,6 +103,50 @@ func TestCollectReusesUsageForAMinute(t *testing.T) {
 	require.NotContains(t, string(entry), "private@example.com")
 }
 
+func TestCollectFallsBackToRecentUsage(t *testing.T) {
+	now := time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name   string
+		status int
+		token  string
+		age    time.Duration
+		shown  bool
+	}{
+		{"rate limited", http.StatusTooManyRequests, "token", 12 * time.Minute, true},
+		{"server error", http.StatusBadGateway, "token", 12 * time.Minute, true},
+		{"login rejected", http.StatusUnauthorized, "token", 12 * time.Minute, false},
+		{"different login", http.StatusTooManyRequests, "other", 12 * time.Minute, false},
+		{"too old", http.StatusTooManyRequests, "token", time.Hour, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			status := http.StatusOK
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":84,"resets_at":"2026-10-22T01:02:00Z"}}`))
+			}))
+			defer server.Close()
+			c := client{http: server.Client(), claudeURL: server.URL, codexURL: server.URL, cache: cache{dir: t.TempDir()}}
+			signedOut := stored(login{err: errSignedOut})
+			c.collect(context.Background(), stored(login{token: "token"}), signedOut, now)
+
+			status = test.status
+			report := c.collect(context.Background(), stored(login{token: test.token}), signedOut, now.Add(test.age))
+			require.NotNil(t, report.Claude.Error)
+			require.Contains(t, *report.Claude.Error, fmt.Sprint(test.status))
+			if !test.shown {
+				require.Nil(t, report.Claude.FiveHour)
+				require.Error(t, report.err())
+				return
+			}
+			require.NoError(t, report.err())
+			require.Equal(t, "50m", report.Claude.FiveHour["resets_in"])
+			text := render(report, false, 120, true)
+			require.Contains(t, text, "84%")
+			require.Contains(t, text, "from 12m ago")
+		})
+	}
+}
+
 func TestMissingCodexLoginCountsAsSignedOut(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 	require.ErrorIs(t, loadCodex().err, errSignedOut)

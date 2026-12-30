@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -58,12 +59,29 @@ func (c client) get(ctx context.Context, url string, auth login, headers map[str
 		case http.StatusTooManyRequests:
 			hint = "; rate limited; retry " + retryAfter(response.Header.Get("Retry-After"))
 		}
-		return fmt.Errorf("usage API returned HTTP %d%s", response.StatusCode, hint)
+		return httpError{status: response.StatusCode, hint: hint}
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(target); err != nil {
 		return fmt.Errorf("invalid usage response: %w", err)
 	}
 	return nil
+}
+
+type httpError struct {
+	status int
+	hint   string
+}
+
+func (e httpError) Error() string {
+	return fmt.Sprintf("usage API returned HTTP %d%s", e.status, e.hint)
+}
+
+// temporary reports whether a failed fetch says nothing about the login and was not interrupted.
+func temporary(err error) bool {
+	if response, ok := errors.AsType[httpError](err); ok {
+		return response.status == http.StatusTooManyRequests || response.status >= 500
+	}
+	return !errors.Is(err, context.Canceled)
 }
 
 // retryAfter reads a Retry-After value, which is either delay seconds or an HTTP date.
@@ -92,6 +110,7 @@ func (c client) collect(ctx context.Context, claude, codex func() login, now tim
 }
 
 // usage shows a fresh cached snapshot without reading credentials, or fetches a new one.
+// When fetching fails temporarily, it shows the same login's recent snapshot with the error.
 func (c client) usage(ctx context.Context, provider string, load func() login, fetch func(context.Context, login) (snapshot, error), now time.Time) windows {
 	cached, ok := c.cache.load(provider)
 	if ok && !c.refresh && cached.within(freshFor, now) {
@@ -105,9 +124,16 @@ func (c client) usage(ctx context.Context, provider string, load func() login, f
 	}
 	latest, err := fetch(ctx, auth)
 	if err != nil {
+		if ok && temporary(err) && cached.Owner == auth.fingerprint() && cached.within(usableFor, now) {
+			if result, cacheErr := cached.windows(now); cacheErr == nil {
+				message := fmt.Sprintf("usage from %s ago; %v", countdown(now.Sub(cached.FetchedAt)), err)
+				result.Error = &message
+				return result
+			}
+		}
 		return failed(err)
 	}
-	latest.FetchedAt = now
+	latest.FetchedAt, latest.Owner = now, auth.fingerprint()
 	result, err := latest.windows(now)
 	if err != nil {
 		return failed(err)

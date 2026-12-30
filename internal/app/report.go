@@ -10,7 +10,8 @@ import (
 
 type window map[string]any
 
-// windows is one provider's usage, or the error that replaced it.
+// windows is one provider's usage, the error that replaced it, or both when the
+// usage is an earlier result standing in for a failed request.
 type windows struct {
 	FiveHour  window     `json:"five_hour"`
 	SevenDay  window     `json:"seven_day"`
@@ -24,6 +25,11 @@ func failed(err error) windows {
 	return windows{Error: &message, signedOut: errors.Is(err, errSignedOut)}
 }
 
+// missing reports whether an error left no usage to show.
+func (w windows) missing() bool {
+	return w.Error != nil && w.FetchedAt == nil
+}
+
 type report struct {
 	Claude windows `json:"claude"`
 	Codex  windows `json:"codex"`
@@ -31,7 +37,7 @@ type report struct {
 
 // err reports why nothing can be shown when every provider failed.
 func (r report) err() error {
-	if r.Claude.Error == nil || r.Codex.Error == nil {
+	if !r.Claude.missing() || !r.Codex.missing() {
 		return nil
 	}
 	return fmt.Errorf("no usage to show\nClaude: %s\nCodex: %s", *r.Claude.Error, *r.Codex.Error)

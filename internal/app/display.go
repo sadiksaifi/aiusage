@@ -43,13 +43,13 @@ func render(data report, colors bool, width int, dark bool) string {
 		name    string
 		windows windows
 	}{{"Claude", data.Claude}, {"Codex", data.Codex}} {
-		if failure := provider.windows.Error; failure != nil {
-			if !provider.windows.signedOut {
-				sections = append(sections, section{name: provider.name, failure: *failure})
-			}
+		if provider.windows.signedOut {
 			continue
 		}
 		block := section{name: provider.name}
+		if failure := provider.windows.Error; failure != nil {
+			block.failure = *failure
+		}
 		for _, item := range []struct {
 			name   string
 			window window
@@ -108,7 +108,7 @@ func render(data report, colors bool, width int, dark bool) string {
 				block.details = append(block.details, item.name+" "+strings.ReplaceAll(key, "_", " ")+": "+fmt.Sprint(w[key]))
 			}
 		}
-		if len(block.rows) > 0 {
+		if len(block.rows) > 0 || block.failure != "" {
 			sections = append(sections, block)
 		}
 	}
@@ -123,7 +123,7 @@ func render(data report, colors bool, width int, dark bool) string {
 	var output []string
 	for _, section := range sections {
 		var body string
-		if section.failure != "" {
+		if len(section.rows) == 0 {
 			body = paint(section.failure, alert, false)
 		} else if stacked {
 			var blocks []string
@@ -162,6 +162,9 @@ func render(data report, colors bool, width int, dark bool) string {
 		}
 		for _, detail := range section.details {
 			body += "\n" + paint(detail, theme.Comment, false)
+		}
+		if len(section.rows) > 0 && section.failure != "" {
+			body += "\n\n" + paint(section.failure, alert, false)
 		}
 		if width > 4 {
 			body = ansi.Wrap(body, width-4, "")

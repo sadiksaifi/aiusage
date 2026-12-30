@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,16 @@ type login struct {
 	account string // Codex only
 	source  string // where the token came from, named when the provider rejects it
 	err     error
+}
+
+// fingerprint identifies the login without revealing it. Claude has no account ID
+// here, so its fingerprint changes whenever Claude Code refreshes the token.
+func (l login) fingerprint() string {
+	identity := l.account
+	if identity == "" {
+		identity = l.token
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
 }
 
 // loadClaude reads the Keychain first on macOS because Claude Code writes logins there.

@@ -12,12 +12,16 @@ import (
 // freshFor is how long a stored snapshot replaces a request to the provider.
 const freshFor = time.Minute
 
+// usableFor is how long a stored snapshot can stand in for a failed request.
+const usableFor = time.Hour
+
 // snapshot is one provider's usage as fetched. Its reset times stay absolute,
 // so countdowns are correct whenever it is shown.
 type snapshot struct {
 	FiveHour  window    `json:"five_hour"`
 	SevenDay  window    `json:"seven_day"`
 	FetchedAt time.Time `json:"fetched_at"`
+	Owner     string    `json:"owner"` // fingerprint of the login that fetched it
 }
 
 // within reports whether s was fetched less than limit before now.

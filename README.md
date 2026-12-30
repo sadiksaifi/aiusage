@@ -34,4 +34,4 @@ Sign in to Claude Code, Codex, or both first. On macOS, Claude credentials come 
 
 Results are reused for a minute, so repeat runs are instant. `--refresh` fetches current usage, for example after switching accounts. `--json` gives the time of each provider's data in `fetched_at`.
 
-aiusage shows every provider you are signed in to and skips the others. When one provider fails, its error appears in place of its usage, and the other provider still shows. `--json` reports that error in the provider's `error` field. aiusage exits with an error only when every provider fails.
+aiusage shows every provider you are signed in to and skips the others. When one provider fails, its error appears in place of its usage, and the other provider still shows. If the failure is temporary, such as a rate limit or no network, the last result from the past hour shows with the error. `--json` reports that error in the provider's `error` field. aiusage exits with an error only when every provider fails.

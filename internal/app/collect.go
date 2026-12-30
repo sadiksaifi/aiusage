@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,13 +22,17 @@ type client struct {
 	http      *http.Client
 	claudeURL string
 	codexURL  string
+	cache     cache
+	refresh   bool // fetch even when the cache is fresh
 }
 
-func newClient() client {
+func newClient(refresh bool) client {
 	return client{
 		http:      &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		claudeURL: "https://api.anthropic.com/api/oauth/usage",
 		codexURL:  "https://chatgpt.com/backend-api/wham/usage",
+		cache:     newCache(),
+		refresh:   refresh,
 	}
 }
 
@@ -54,12 +59,29 @@ func (c client) get(ctx context.Context, url string, auth login, headers map[str
 		case http.StatusTooManyRequests:
 			hint = "; rate limited; retry " + retryAfter(response.Header.Get("Retry-After"))
 		}
-		return fmt.Errorf("usage API returned HTTP %d%s", response.StatusCode, hint)
+		return httpError{status: response.StatusCode, hint: hint}
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(target); err != nil {
 		return fmt.Errorf("invalid usage response: %w", err)
 	}
 	return nil
+}
+
+type httpError struct {
+	status int
+	hint   string
+}
+
+func (e httpError) Error() string {
+	return fmt.Sprintf("usage API returned HTTP %d%s", e.status, e.hint)
+}
+
+// temporary reports whether a failed fetch says nothing about the login and was not interrupted.
+func temporary(err error) bool {
+	if response, ok := errors.AsType[httpError](err); ok {
+		return response.status == http.StatusTooManyRequests || response.status >= 500
+	}
+	return !errors.Is(err, context.Canceled)
 }
 
 // retryAfter reads a Retry-After value, which is either delay seconds or an HTTP date.
@@ -81,47 +103,55 @@ func retryAfter(value string) string {
 func (c client) collect(ctx context.Context, claude, codex func() login, now time.Time) report {
 	var result report
 	var wg sync.WaitGroup
-	wg.Go(func() { result.Claude = c.claude(ctx, claude(), now) })
-	wg.Go(func() { result.Codex = c.codex(ctx, codex(), now) })
+	wg.Go(func() { result.Claude = c.usage(ctx, "claude", claude, c.claude, now) })
+	wg.Go(func() { result.Codex = c.usage(ctx, "codex", codex, c.codex, now) })
 	wg.Wait()
 	return result
 }
 
-func (c client) claude(ctx context.Context, auth login, now time.Time) windows {
+// usage shows a fresh cached snapshot without reading credentials, or fetches a new one.
+// When fetching fails temporarily, it shows the same login's recent snapshot with the error.
+func (c client) usage(ctx context.Context, provider string, load func() login, fetch func(context.Context, login) (snapshot, error), now time.Time) windows {
+	cached, ok := c.cache.load(provider)
+	if ok && !c.refresh && cached.within(freshFor, now) {
+		if result, err := cached.windows(now); err == nil {
+			return result
+		}
+	}
+	auth := load()
 	if auth.err != nil {
 		return failed(auth.err)
 	}
+	latest, err := fetch(ctx, auth)
+	if err != nil {
+		if ok && temporary(err) && cached.Owner == auth.fingerprint() && cached.within(usableFor, now) {
+			if result, cacheErr := cached.windows(now); cacheErr == nil {
+				message := fmt.Sprintf("usage from %s ago; %v", countdown(now.Sub(cached.FetchedAt)), err)
+				result.Error = &message
+				return result
+			}
+		}
+		return failed(err)
+	}
+	latest.FetchedAt, latest.Owner = now, auth.fingerprint()
+	result, err := latest.windows(now)
+	if err != nil {
+		return failed(err)
+	}
+	c.cache.store(provider, latest)
+	return result
+}
+
+func (c client) claude(ctx context.Context, auth login) (snapshot, error) {
 	var data struct {
 		FiveHour window `json:"five_hour"`
 		SevenDay window `json:"seven_day"`
 	}
-	if err := c.get(ctx, c.claudeURL, auth, map[string]string{"anthropic-beta": "oauth-2025-04-20"}, &data); err != nil {
-		return failed(err)
-	}
-	for _, w := range []window{data.FiveHour, data.SevenDay} {
-		if w == nil {
-			continue
-		}
-		raw, ok := w["resets_at"].(string)
-		if !ok {
-			w["resets_in"] = nil
-			continue
-		}
-		reset, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			return failed(fmt.Errorf("invalid reset timestamp"))
-		}
-		for key, value := range resetFields(reset, now) {
-			w[key] = value
-		}
-	}
-	return windows{FiveHour: data.FiveHour, SevenDay: data.SevenDay}
+	err := c.get(ctx, c.claudeURL, auth, map[string]string{"anthropic-beta": "oauth-2025-04-20"}, &data)
+	return snapshot{FiveHour: data.FiveHour, SevenDay: data.SevenDay}, err
 }
 
-func (c client) codex(ctx context.Context, auth login, now time.Time) windows {
-	if auth.err != nil {
-		return failed(auth.err)
-	}
+func (c client) codex(ctx context.Context, auth login) (snapshot, error) {
 	var data struct {
 		RateLimit struct {
 			Primary   *codexWindow `json:"primary_window"`
@@ -129,21 +159,19 @@ func (c client) codex(ctx context.Context, auth login, now time.Time) windows {
 		} `json:"rate_limit"`
 	}
 	if err := c.get(ctx, c.codexURL, auth, map[string]string{"ChatGPT-Account-Id": auth.account}, &data); err != nil {
-		return failed(err)
+		return snapshot{}, err
 	}
-	var result windows
+	var result snapshot
 	for _, raw := range []*codexWindow{data.RateLimit.Primary, data.RateLimit.Secondary} {
 		if raw == nil {
 			continue
 		}
-		w := window{"used_percent": nil, "resets_at": nil, "resets_in": nil}
+		w := window{"used_percent": nil, "resets_at": nil}
 		if raw.UsedPercent != nil {
 			w["used_percent"] = *raw.UsedPercent
 		}
 		if raw.ResetAt != nil {
-			for key, value := range resetFields(time.Unix(*raw.ResetAt, 0), now) {
-				w[key] = value
-			}
+			w["resets_at"] = time.Unix(*raw.ResetAt, 0).UTC().Format(time.RFC3339)
 		}
 		switch raw.Seconds {
 		case 18000:
@@ -152,5 +180,5 @@ func (c client) codex(ctx context.Context, auth login, now time.Time) windows {
 			result.SevenDay = w
 		}
 	}
-	return result
+	return result, nil
 }

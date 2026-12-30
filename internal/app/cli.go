@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 )
 
 func Run(ctx context.Context) error {
-	var jsonOutput, upgradeRequested bool
+	var jsonOutput, refresh, upgradeRequested bool
 	cmd := &cobra.Command{
 		Use:   "aiusage",
 		Short: "See Claude Code and Codex usage and reset times",
@@ -30,7 +31,17 @@ func Run(ctx context.Context) error {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), 35*time.Second)
 			defer cancel()
-			data := newClient().collect(ctx, func() login { return loadClaude(ctx) }, loadCodex, time.Now())
+			terminal := term.IsTerminal(os.Stdout.Fd())
+			_, noColor := os.LookupEnv("NO_COLOR")
+			colors := terminal && !noColor && os.Getenv("TERM") != "dumb"
+			dark := true
+			var background sync.WaitGroup
+			if colors && !jsonOutput {
+				background.Go(func() { dark = lipgloss.HasDarkBackground(os.Stdin, os.Stdout) })
+			}
+			data := newClient(refresh).collect(ctx, func() login { return loadClaude(ctx) }, loadCodex, time.Now())
+			// The query holds the terminal in raw mode, so it must finish before any output or exit.
+			background.Wait()
 			if err := data.err(); err != nil {
 				return err
 			}
@@ -39,15 +50,10 @@ func Run(ctx context.Context) error {
 				encoder.SetIndent("", "  ")
 				return encoder.Encode(data)
 			}
-			_, noColor := os.LookupEnv("NO_COLOR")
-			colors := term.IsTerminal(os.Stdout.Fd()) && !noColor && os.Getenv("TERM") != "dumb"
-			width, dark := 120, true
-			if term.IsTerminal(os.Stdout.Fd()) {
+			width := 120
+			if terminal {
 				if columns, _, err := term.GetSize(os.Stdout.Fd()); err == nil {
 					width = columns
-				}
-				if colors {
-					dark = lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
 				}
 			}
 			output := colorprofile.NewWriter(cmd.OutOrStdout(), os.Environ())
@@ -57,5 +63,6 @@ func Run(ctx context.Context) error {
 	}
 	cmd.Flags().BoolVar(&upgradeRequested, "upgrade", false, "Upgrade via Homebrew or a SHA-256-verified release download")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print full JSON, including null fields")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Fetch current usage instead of results up to a minute old")
 	return fang.Execute(ctx, cmd, fang.WithVersion(currentVersion()), fang.WithNotifySignal(os.Interrupt, syscall.SIGTERM))
 }
